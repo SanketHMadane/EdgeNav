@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+*.pt
+*.onnx
+*.engine
+runs/
+outputs/
+results/raw/
+data/raw/
