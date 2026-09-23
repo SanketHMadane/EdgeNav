@@ -1,3 +1,12 @@
+## Author
+
+**Sanket Hemant Madane**
+
+## Contact
+
+- **Name:** Sanket Hemant Madane
+- **Phone:** 7020652543
+- **Email:** madanesanket1@gmail.com
 # EdgeNav
 
 ## Vision-Based Perception for Edge Robotics
