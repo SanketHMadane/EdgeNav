@@ -49,21 +49,45 @@ def estimate_distance(
         Estimated distance in meters.
     """
 
-    _, y1, _, y2 = bbox
+    try:
+        coordinates = tuple(bbox)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Bounding box must contain exactly four finite coordinates.") from exc
+
+    if len(coordinates) != 4:
+        raise ValueError("Bounding box must contain exactly four finite coordinates.")
+
+    try:
+        x1, y1, x2, y2 = (float(value) for value in coordinates)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Bounding box coordinates must be finite numbers.") from exc
+
+    if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+        raise ValueError("Bounding box coordinates must be finite numbers.")
 
     bbox_height_px = y2 - y1
 
-    if bbox_height_px <= 0:
-        raise ValueError("Bounding-box height must be positive.")
+    if y2 <= y1:
+        raise ValueError("Bounding-box bottom coordinate y2 must be greater than top coordinate y1.")
 
-    if object_height_m <= 0:
-        raise ValueError("Object height must be positive.")
+    try:
+        object_height_m = float(object_height_m)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Object height must be finite and strictly positive.") from exc
 
-    if camera.focal_length_px <= 0:
-        raise ValueError("Focal length must be positive.")
+    if not math.isfinite(object_height_m) or object_height_m <= 0:
+        raise ValueError("Object height must be finite and strictly positive.")
+
+    try:
+        focal_length_px = float(camera.focal_length_px)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Focal length must be finite and strictly positive.") from exc
+
+    if not math.isfinite(focal_length_px) or focal_length_px <= 0:
+        raise ValueError("Focal length must be finite and strictly positive.")
 
     distance_m = (
-        camera.focal_length_px * object_height_m
+        focal_length_px * object_height_m
     ) / bbox_height_px
 
     return distance_m
