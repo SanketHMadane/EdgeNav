@@ -224,9 +224,11 @@ def main():
             if class_name not in OBJECT_HEIGHTS:
                 continue
 
+            bbox_tuple = tuple(float(coordinate) for coordinate in bbox)
+
             try:
                 distance = estimate_distance_for_class(
-                    bbox=tuple(bbox),
+                    bbox=bbox_tuple,
                     class_name=class_name,
                     camera=camera,
                     object_heights=OBJECT_HEIGHTS,
@@ -235,7 +237,7 @@ def main():
                 print(
                     f"Warning: skipping invalid detection in "
                     f"{image_path.name} ({class_name}, "
-                    f"bbox={tuple(bbox)}): {exc}"
+                    f"bbox={bbox_tuple}): {exc}"
                 )
                 continue
 
