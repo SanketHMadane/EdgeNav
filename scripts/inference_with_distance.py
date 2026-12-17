@@ -11,7 +11,7 @@ from src.distance import (
 # Paths
 
 MODEL_PATH = Path(
-    "runs/detect/runs/detect/"
+    "runs/detect/"
     "yolo26n_navigation_baseline/weights/best.pt"
 )
 

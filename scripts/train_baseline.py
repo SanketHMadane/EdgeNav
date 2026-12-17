@@ -11,7 +11,7 @@ DEVICE = 0
 WORKERS = 4
 PATIENCE = 10
 
-PROJECT = "detect"
+PROJECT = "runs/detect"
 EXPERIMENT_NAME = "yolo26n_navigation_baseline"
 
 
