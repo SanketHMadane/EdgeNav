@@ -1,0 +1,12 @@
+# Core YOLO training, inference, and export APIs.
+ultralytics>=8.3,<9
+
+# Direct imports used by dataset preparation, analysis, and reporting.
+PyYAML
+numpy
+Pillow
+pandas
+
+# Used for image loading and annotation in the distance demo; headless is
+# appropriate for cloud environments without GUI libraries.
+opencv-python-headless
