@@ -10,3 +10,4 @@ pandas
 # Used for image loading and annotation in the distance demo; headless is
 # appropriate for cloud environments without GUI libraries.
 opencv-python-headless
+matplotlib
