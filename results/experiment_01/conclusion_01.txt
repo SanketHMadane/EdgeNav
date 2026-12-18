@@ -1,0 +1,7 @@
+Experiment 01: Object Size Analysis — Conclusion
+
+The experiment analyzed YOLO26n's detection performance across 1,418 validation images containing 4,776 ground-truth objects. The model achieved an overall recall of approximately 89.7% using a class-specific greedy matching strategy with an IoU threshold of 0.20.
+
+Class-wise analysis revealed that cone detection is the primary weakness, with a 75.7% recall and 24.3% miss rate, compared to 96.0% recall for stop signs and 92.0% for persons. Cones also had a significantly smaller median bounding-box height (46 px) and area (588 px²).
+
+These results suggest that detecting small objects, particularly cones, is a key challenge for the current model. However, object size alone may not explain the performance gap, indicating the need for further investigation into localization errors, confidence levels, and visual characteristics.
