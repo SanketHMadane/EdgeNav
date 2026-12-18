@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 import shutil
 import yaml
@@ -107,13 +108,16 @@ def process_split(src_split: str, dst_split: str) -> None:
 # Main
 # --------------------------------------------------
 
-def main():
+def main(overwrite: bool = False):
     if not ROOT.exists():
         raise FileNotFoundError(f"Dataset not found: {ROOT}")
 
-    # Remove an existing processed dataset so the script
-    # always produces a clean result.
     if OUTPUT.exists():
+        if not overwrite:
+            raise FileExistsError(
+                f"Processed dataset already exists: {OUTPUT}. "
+                "Move it or rerun with --overwrite to replace it."
+            )
         shutil.rmtree(OUTPUT)
 
     for src_split, dst_split in SPLIT_MAP.items():
@@ -139,4 +143,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace the existing processed dataset before rebuilding it.",
+    )
+    main(overwrite=parser.parse_args().overwrite)
