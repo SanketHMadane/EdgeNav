@@ -35,9 +35,9 @@ SPLIT_MAP = {
 # Helpers
 # --------------------------------------------------
 
-def process_split(src_split: str, dst_split: str) -> None:
-    src_images = ROOT / src_split / "images"
-    src_labels = ROOT / src_split / "labels"
+def process_split(src_split: str, dst_split: str, source: Path = ROOT) -> None:
+    src_images = source / src_split / "images"
+    src_labels = source / src_split / "labels"
 
     dst_images = OUTPUT / dst_split / "images"
     dst_labels = OUTPUT / dst_split / "labels"
@@ -108,9 +108,9 @@ def process_split(src_split: str, dst_split: str) -> None:
 # Main
 # --------------------------------------------------
 
-def main(overwrite: bool = False):
-    if not ROOT.exists():
-        raise FileNotFoundError(f"Dataset not found: {ROOT}")
+def main(overwrite: bool = False, source: Path = ROOT):
+    if not source.exists():
+        raise FileNotFoundError(f"Dataset not found: {source}")
 
     if OUTPUT.exists():
         if not overwrite:
@@ -121,7 +121,7 @@ def main(overwrite: bool = False):
         shutil.rmtree(OUTPUT)
 
     for src_split, dst_split in SPLIT_MAP.items():
-        process_split(src_split, dst_split)
+        process_split(src_split, dst_split, source=source)
 
     # Create our own YOLO dataset configuration
     data = {
@@ -149,4 +149,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Replace the existing processed dataset before rebuilding it.",
     )
-    main(overwrite=parser.parse_args().overwrite)
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=ROOT,
+        help=f"Source dataset directory (default: {ROOT}).",
+    )
+    args = parser.parse_args()
+    main(overwrite=args.overwrite, source=args.source)
