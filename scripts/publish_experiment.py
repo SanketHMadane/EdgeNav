@@ -1,3 +1,18 @@
+"""I EXPERIENCED MY FIRST DIVERGENT BRANCH😂😂😂, IMAGINE IT AS THIS:
+A → B
+ \
+  C
+ AND WE NEED TO FIX IT TO THIS:
+ A → B → C'
+ C' INSTEAD OF C BCS ITS HASH CHANGES.
+ WHAT I DID TO FIX IT: 
+1)git status
+git rebase origin/experiments
+Provided the working tree is clean, Git replays our local commit on top of the remote commit.
+2)git log --oneline -5
+git push origin experiments
+Git creates a new commit with a different parent(B instead of A) and therefore a different hash(C is now C'). Its code changes are preserved."""
+
 """Publish lightweight experiment records from staging into the GitHub repo.
 
 Reads collected artifacts from:
