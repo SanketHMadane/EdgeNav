@@ -529,6 +529,7 @@ def test_auth_resolution_kaggle_secrets_local_and_missing(tmp_path, monkeypatch)
         ua.resolve_kaggle_auth_env(base_env={})
         raise AssertionError("Expected RuntimeError when auth is missing")
     except RuntimeError as exc:
+        assert "KAGGLE_API_TOKEN_Experiments_Automatic_exp_workflow" in str(exc)
         assert "KAGGLE_API_TOKEN" in str(exc)
         assert "kaggle.json" in str(exc)
 
@@ -537,12 +538,13 @@ def test_auth_resolution_kaggle_secrets_local_and_missing(tmp_path, monkeypatch)
     assert env["KAGGLE_API_TOKEN"] == "super-secret-env"
     assert "super-secret-env" in secrets
 
-    # Case 3: Kaggle Notebook UserSecretsClient supplies KAGGLE_API_TOKEN.
+    # Case 3: Kaggle Notebook UserSecretsClient reads the custom secret label
+    # and exports it under KAGGLE_API_TOKEN for the Kaggle CLI.
     fake_module = types.ModuleType("kaggle_secrets")
 
     class FakeSecretsClient:
         def get_secret(self, name):
-            assert name == "KAGGLE_API_TOKEN"
+            assert name == "KAGGLE_API_TOKEN_Experiments_Automatic_exp_workflow"
             return "super-secret-kaggle"
 
     fake_module.UserSecretsClient = FakeSecretsClient

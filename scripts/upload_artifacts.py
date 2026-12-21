@@ -46,6 +46,12 @@ DATASET_SLUG = "sankethmadane/edgenav-experiment-artifacts"
 DATASET_TITLE = "EdgeNav Experiment Artifacts"
 DATASET_METADATA_FILENAME = "dataset-metadata.json"
 
+# Label stored inside Kaggle Notebook Secrets (Add-ons -> Secrets).
+KAGGLE_SECRET_LABEL = "KAGGLE_API_TOKEN_Experiments_Automatic_exp_workflow"
+
+# Environment variable name that the official Kaggle CLI expects.
+KAGGLE_API_TOKEN_ENV_VAR = "KAGGLE_API_TOKEN"
+
 # Default local folders (both live under outputs/, which is already gitignored).
 DEFAULT_STAGING_ROOT = Path("outputs/artifacts_staging")
 DEFAULT_UPLOAD_ROOT = Path("outputs/kaggle_upload")
@@ -544,7 +550,7 @@ def _has_local_kaggle_auth(env: Mapping[str, str]) -> bool:
 
 
 def _load_kaggle_secret_token() -> str | None:
-    """Try reading KAGGLE_API_TOKEN from Kaggle Notebook Secrets if available."""
+    """Try reading the Kaggle API token from Kaggle Notebook Secrets if available."""
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
     except ImportError:
@@ -552,7 +558,8 @@ def _load_kaggle_secret_token() -> str | None:
         return None
 
     try:
-        token = UserSecretsClient().get_secret("KAGGLE_API_TOKEN")
+        # Read using the exact label configured in Kaggle Notebook Secrets.
+        token = UserSecretsClient().get_secret(KAGGLE_SECRET_LABEL)
     except Exception:
         # Secret is missing or cannot be accessed in this notebook; caller handles fallback.
         return None
@@ -571,16 +578,16 @@ def resolve_kaggle_auth_env(
     secrets_to_redact: list[str] = []
 
     # 1. Use KAGGLE_API_TOKEN if it is already present in the environment.
-    env_token = child_env.get("KAGGLE_API_TOKEN", "").strip()
+    env_token = child_env.get(KAGGLE_API_TOKEN_ENV_VAR, "").strip()
     if env_token:
-        child_env["KAGGLE_API_TOKEN"] = env_token
+        child_env[KAGGLE_API_TOKEN_ENV_VAR] = env_token
         secrets_to_redact.append(env_token)
         return child_env, secrets_to_redact
 
-    # 2. Try reading KAGGLE_API_TOKEN from Kaggle Notebook Secrets.
+    # 2. Read the token from Kaggle Secrets and pass it as KAGGLE_API_TOKEN for the CLI.
     secret_token = _load_kaggle_secret_token()
     if secret_token:
-        child_env["KAGGLE_API_TOKEN"] = secret_token
+        child_env[KAGGLE_API_TOKEN_ENV_VAR] = secret_token
         secrets_to_redact.append(secret_token)
         return child_env, secrets_to_redact
 
@@ -595,8 +602,8 @@ def resolve_kaggle_auth_env(
     raise RuntimeError(
         "Kaggle authentication is not configured.\n"
         "Configure one of the following before uploading:\n"
-        "  - Kaggle Notebook: Add 'KAGGLE_API_TOKEN' under Add-ons -> Secrets and attach it.\n"
-        "  - Local environment: Set KAGGLE_API_TOKEN, or configure ~/.kaggle/access_token "
+        f"  - Kaggle Notebook: Add '{KAGGLE_SECRET_LABEL}' under Add-ons -> Secrets and attach it.\n"
+        f"  - Local environment: Set {KAGGLE_API_TOKEN_ENV_VAR}, or configure ~/.kaggle/access_token "
         "or ~/.kaggle/kaggle.json (or KAGGLE_USERNAME and KAGGLE_KEY)."
     )
 
