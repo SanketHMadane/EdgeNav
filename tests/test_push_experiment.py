@@ -145,7 +145,7 @@ def _install_fake_kaggle_secrets(monkeypatch, token: str | None = "ghp_fake_test
 
     class FakeSecretsClient:
         def get_secret(self, name):
-            assert name == "GITHUB_TOKEN"
+            assert name == "GITHUB_TOKEN_EdgeNav_Experiments"
             if error is not None:
                 raise error
             return token
@@ -453,7 +453,7 @@ def test_missing_kaggle_secret_inside_kaggle_fails_clearly(tmp_path, monkeypatch
         pe.push_experiment("experiment_01", cwd=tmp_path)
         raise AssertionError("Expected RuntimeError when Kaggle secret is unavailable")
     except RuntimeError as exc:
-        assert "GITHUB_TOKEN" in str(exc)
+        assert "GITHUB_TOKEN_EdgeNav_Experiments" in str(exc)
         assert "Add-ons -> Secrets" in str(exc)
 
 

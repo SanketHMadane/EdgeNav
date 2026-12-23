@@ -45,8 +45,8 @@ except ImportError:
 DEFAULT_BRANCH = "experiments"
 DEFAULT_REMOTE = "origin"
 
-# Secret/environment variable names used for GitHub HTTPS authentication.
-GITHUB_TOKEN_SECRET_LABEL = "GITHUB_TOKEN"
+# Kaggle Secret label for GitHub auth, and standard local environment variable fallback.
+GITHUB_TOKEN_SECRET_LABEL = "GITHUB_TOKEN_EdgeNav_Experiments"
 GITHUB_TOKEN_ENV_VAR = "GITHUB_TOKEN"
 
 # Internal env var passed only to the temporary GIT_ASKPASS subprocess.
@@ -490,7 +490,7 @@ def verify_outgoing_commits_safe(
 
 
 def _load_kaggle_github_token() -> tuple[str | None, str]:
-    """Read GITHUB_TOKEN from Kaggle Secrets if running inside a Kaggle Notebook."""
+    """Read the GitHub token secret from Kaggle Secrets if running inside a Kaggle Notebook."""
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
     except ImportError:
@@ -519,7 +519,7 @@ def resolve_github_auth(
     if env_token:
         return env_token, "env"
 
-    # 2. In Kaggle Notebooks, require GITHUB_TOKEN from Kaggle Secrets (no prompts).
+    # 2. In Kaggle Notebooks, require GITHUB_TOKEN_EdgeNav_Experiments from Kaggle Secrets (no prompts).
     secret_token, status = _load_kaggle_github_token()
     if secret_token:
         return secret_token, "kaggle_secrets"
