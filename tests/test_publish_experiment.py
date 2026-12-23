@@ -508,3 +508,232 @@ def test_gitignore_excludes_checkpoints_and_staging():
     }
     assert "*.pt" in gitignore_lines
     assert "outputs/" in gitignore_lines
+
+
+def test_publish_includes_staged_comparison_csv_under_results(tmp_path):
+    staging_root = tmp_path / "staging"
+    experiments_root = tmp_path / "experiments"
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    # Add a staged comparison CSV and record it under metadata["analysis_artifacts"].
+    comp_bytes = b"experiment_id,checkpoint,class_name,mAP50\nexperiment_01,best.pt,cone,0.75\n"
+    comp_path = staging_dir / "analysis" / "checkpoint_comparison.csv"
+    comp_path.parent.mkdir(parents=True)
+    comp_path.write_bytes(comp_bytes)
+
+    orig_meta_text = (staging_dir / "metadata.json").read_text(encoding="utf-8")
+    meta = json.loads(orig_meta_text)
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": len(comp_bytes),
+            "sha256": _sha256(comp_bytes),
+        }
+    }
+    updated_meta_text = json.dumps(meta, indent=2) + "\n"
+    (staging_dir / "metadata.json").write_text(updated_meta_text, encoding="utf-8")
+    orig_results_bytes = (staging_dir / "results.csv").read_bytes()
+    orig_args_bytes = (staging_dir / "args.yaml").read_bytes()
+
+    dest_dir, created_files = pe.publish_experiment(
+        "experiment_01",
+        staging_root=staging_root,
+        experiments_root=experiments_root,
+    )
+
+    # Confirm exact GitHub layout with comparison CSV placed under results/.
+    rel_files = sorted(p.relative_to(dest_dir).as_posix() for p in dest_dir.rglob("*") if p.is_file())
+    assert rel_files == [
+        "README.md",
+        "configs/args.yaml",
+        "metadata.json",
+        "results/checkpoint_comparison.csv",
+        "results/results.csv",
+    ]
+    assert sorted(p.relative_to(dest_dir).as_posix() for p in created_files) == rel_files
+    assert (dest_dir / "results" / "checkpoint_comparison.csv").read_bytes() == comp_bytes
+    assert (dest_dir / "results" / "results.csv").read_bytes() == orig_results_bytes
+    assert (dest_dir / "configs" / "args.yaml").read_bytes() == orig_args_bytes
+    assert list(dest_dir.rglob("*.pt")) == []
+
+    # Confirm published metadata records the published path while staging metadata stays untouched.
+    pub_meta = json.loads((dest_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert pub_meta["analysis_artifacts"]["checkpoint_comparison.csv"]["published_relative_path"] == "results/checkpoint_comparison.csv"
+    assert pub_meta["analysis_artifacts"]["checkpoint_comparison.csv"]["sha256"] == _sha256(comp_bytes)
+    assert pub_meta["checkpoints"] == meta["checkpoints"]
+    assert pub_meta["artifacts"] == meta["artifacts"]
+    assert (staging_dir / "metadata.json").read_text(encoding="utf-8") == updated_meta_text
+
+    # Confirm README documents the comparison artifact factually without inventing conclusions.
+    readme = (dest_dir / "README.md").read_text(encoding="utf-8")
+    assert "### Analysis Artifacts" in readme
+    assert "[results/checkpoint_comparison.csv](results/checkpoint_comparison.csv)" in readme
+    assert _sha256(comp_bytes) in readme
+
+
+def test_publish_rejects_tampered_comparison_csv_and_preserves_existing_record(tmp_path):
+    staging_root = tmp_path / "staging"
+    experiments_root = tmp_path / "experiments"
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    dest_dir, _ = pe.publish_experiment(
+        "experiment_01",
+        description="Original record",
+        staging_root=staging_root,
+        experiments_root=experiments_root,
+    )
+
+    # Record expected hash for good bytes, then tamper with staged comparison CSV.
+    comp_path = staging_dir / "analysis" / "checkpoint_comparison.csv"
+    comp_path.parent.mkdir(parents=True)
+    comp_path.write_bytes(b"tampered-comparison")
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": len(b"expected-comparison"),
+            "sha256": _sha256(b"expected-comparison"),
+        }
+    }
+    (staging_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        pe.publish_experiment(
+            "experiment_01",
+            description="Should fail",
+            staging_root=staging_root,
+            experiments_root=experiments_root,
+            overwrite=True,
+        )
+        raise AssertionError("Expected RuntimeError for tampered comparison CSV")
+    except RuntimeError as exc:
+        assert "checkpoint_comparison.csv" in str(exc)
+
+    assert "Original record" in (dest_dir / "README.md").read_text(encoding="utf-8")
+    assert not (dest_dir / "results" / "checkpoint_comparison.csv").exists()
+
+
+def test_publish_explicit_comparison_csv_records_actual_source_path_and_preserves_metadata(tmp_path):
+    staging_root = tmp_path / "staging"
+    experiments_root = tmp_path / "experiments"
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    # Put a stale staging-relative entry and an unrelated analysis entry in staging metadata.
+    other_entry = {"filename": "other_notes.csv", "sha256": "abc123", "size_bytes": 12}
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["custom_note"] = "keep-this-field"
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": 10,
+            "sha256": _sha256(b"old-staged"),
+        },
+        "other_notes.csv": other_entry,
+    }
+    orig_staging_meta_text = json.dumps(meta, indent=2) + "\n"
+    (staging_dir / "metadata.json").write_text(orig_staging_meta_text, encoding="utf-8")
+
+    # Create an external comparison CSV outside the staging directory.
+    external_csv = tmp_path / "external_results" / "checkpoint_comparison.csv"
+    external_csv.parent.mkdir(parents=True)
+    comp_bytes = b"experiment_id,checkpoint,class_name,mAP50-95\nexperiment_01,best.pt,cone,0.52\n"
+    external_csv.write_bytes(comp_bytes)
+
+    dest_dir, _ = pe.publish_experiment(
+        "experiment_01",
+        staging_root=staging_root,
+        experiments_root=experiments_root,
+        comparison_csv=external_csv,
+    )
+
+    # Published CSV must match the explicit external file exactly.
+    published_csv = dest_dir / "results" / "checkpoint_comparison.csv"
+    assert published_csv.read_bytes() == comp_bytes
+
+    # Published metadata must record the resolved external source_path and drop stale source_relative_path.
+    pub_meta = json.loads((dest_dir / "metadata.json").read_text(encoding="utf-8"))
+    comp_entry = pub_meta["analysis_artifacts"]["checkpoint_comparison.csv"]
+    assert comp_entry["filename"] == "checkpoint_comparison.csv"
+    assert comp_entry["published_relative_path"] == "results/checkpoint_comparison.csv"
+    assert comp_entry["source_path"] == str(external_csv.resolve())
+    assert "source_relative_path" not in comp_entry
+    assert comp_entry["size_bytes"] == len(comp_bytes)
+    assert comp_entry["sha256"] == _sha256(comp_bytes)
+
+    # Existing top-level metadata fields and unrelated analysis entries must remain intact.
+    assert pub_meta["schema_version"] == meta["schema_version"]
+    assert pub_meta["experiment_id"] == meta["experiment_id"]
+    assert pub_meta["checkpoints"] == meta["checkpoints"]
+    assert pub_meta["artifacts"] == meta["artifacts"]
+    assert pub_meta["training_config"] == meta["training_config"]
+    assert pub_meta["validation_metrics"] == meta["validation_metrics"]
+    assert pub_meta["custom_note"] == "keep-this-field"
+    assert pub_meta["analysis_artifacts"]["other_notes.csv"] == other_entry
+
+    # Original staging metadata.json must never be modified.
+    assert (staging_dir / "metadata.json").read_text(encoding="utf-8") == orig_staging_meta_text
+
+
+def test_publish_explicit_comparison_csv_failure_preserves_existing_record(tmp_path):
+    staging_root = tmp_path / "staging"
+    experiments_root = tmp_path / "experiments"
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    # Publish an initial valid record that we expect to survive a later failure.
+    dest_dir, _ = pe.publish_experiment(
+        "experiment_01",
+        description="Original valid record",
+        staging_root=staging_root,
+        experiments_root=experiments_root,
+    )
+    orig_readme = (dest_dir / "README.md").read_text(encoding="utf-8")
+    orig_pub_meta = (dest_dir / "metadata.json").read_text(encoding="utf-8")
+
+    # Case 1: Missing explicit --comparison-csv fails without touching existing record.
+    missing_csv = tmp_path / "does_not_exist.csv"
+    try:
+        pe.publish_experiment(
+            "experiment_01",
+            description="Should fail",
+            staging_root=staging_root,
+            experiments_root=experiments_root,
+            overwrite=True,
+            comparison_csv=missing_csv,
+        )
+        raise AssertionError("Expected FileNotFoundError for missing explicit comparison CSV")
+    except FileNotFoundError as exc:
+        assert "does_not_exist.csv" in str(exc)
+
+    assert (dest_dir / "README.md").read_text(encoding="utf-8") == orig_readme
+    assert (dest_dir / "metadata.json").read_text(encoding="utf-8") == orig_pub_meta
+    assert not (dest_dir / "results" / "checkpoint_comparison.csv").exists()
+
+    # Case 2: Metadata lists comparison CSV, but staged file is missing.
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": 12,
+            "sha256": _sha256(b"missing-file"),
+        }
+    }
+    (staging_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        pe.publish_experiment(
+            "experiment_01",
+            staging_root=staging_root,
+            experiments_root=experiments_root,
+            overwrite=True,
+        )
+        raise AssertionError("Expected FileNotFoundError when metadata lists missing comparison CSV")
+    except FileNotFoundError as exc:
+        assert "checkpoint_comparison.csv" in str(exc)
+
+    assert (dest_dir / "README.md").read_text(encoding="utf-8") == orig_readme
+    assert (dest_dir / "metadata.json").read_text(encoding="utf-8") == orig_pub_meta
+    assert not list(experiments_root.glob(".experiment_01.tmp-*"))

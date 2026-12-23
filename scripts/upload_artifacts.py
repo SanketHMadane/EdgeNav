@@ -72,6 +72,11 @@ REQUIRED_EXPERIMENT_FILES = (
     "metadata.json",
 )
 
+# Optional post-training comparison CSV stored separately from model checkpoints.
+COMPARISON_CSV_FILENAME = "checkpoint_comparison.csv"
+ANALYSIS_SUBDIR_NAME = "analysis"
+ANALYSIS_COMPARISON_CSV_REL_PATH = Path(ANALYSIS_SUBDIR_NAME) / COMPARISON_CSV_FILENAME
+
 # File names that look like secrets and must never be uploaded.
 FORBIDDEN_CREDENTIAL_FILENAMES = frozenset({"kaggle.json", ".env", "access_token"})
 
@@ -253,6 +258,67 @@ def verify_staged_hashes(
             )
 
 
+def resolve_and_verify_comparison_csv(
+    staging_dir: Path,
+    metadata: dict[str, Any],
+    comparison_csv: Path | None = None,
+) -> Path | None:
+    """Locate the optional comparison CSV and verify its SHA-256 against metadata.json."""
+    analysis_meta = metadata.get("analysis_artifacts")
+    recorded_entry = (
+        analysis_meta.get(COMPARISON_CSV_FILENAME)
+        if isinstance(analysis_meta, dict)
+        else None
+    )
+
+    if comparison_csv is not None:
+        # When passed explicitly, require the comparison CSV to exist and be non-empty.
+        candidate = comparison_csv.expanduser()
+        if candidate.is_symlink() and not candidate.exists():
+            raise FileNotFoundError(f"Comparison CSV is a broken symlink: {candidate}.")
+        if not candidate.exists():
+            raise FileNotFoundError(f"Specified comparison CSV does not exist: {candidate.resolve()}")
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Comparison CSV path is not a regular file: {resolved}.")
+        if resolved.stat().st_size == 0:
+            raise ValueError(f"Comparison CSV is empty (0 bytes): {resolved}.")
+        return resolved
+
+    # Otherwise check the staged analysis/checkpoint_comparison.csv file.
+    staged_candidate = staging_dir / ANALYSIS_COMPARISON_CSV_REL_PATH
+    if staged_candidate.is_symlink() and not staged_candidate.exists():
+        raise FileNotFoundError(f"Staged comparison CSV is a broken symlink: {staged_candidate}.")
+
+    if not staged_candidate.exists():
+        # Fail clearly if metadata lists the comparison CSV but the file is missing.
+        if isinstance(recorded_entry, dict):
+            raise FileNotFoundError(
+                f"Metadata lists '{COMPARISON_CSV_FILENAME}' but file is missing: {staged_candidate}."
+            )
+        return None
+
+    resolved = staged_candidate.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Staged comparison CSV is not a regular file: {resolved}.")
+    if resolved.stat().st_size == 0:
+        raise ValueError(f"Staged comparison CSV is empty (0 bytes): {resolved}.")
+
+    # Verify the staged comparison CSV hash against metadata.json when recorded.
+    if isinstance(recorded_entry, dict):
+        expected_sha256 = recorded_entry.get("sha256")
+        if isinstance(expected_sha256, str) and expected_sha256.strip():
+            actual_sha256 = compute_sha256(resolved).lower()
+            expected_clean = expected_sha256.strip().lower()
+            if actual_sha256 != expected_clean:
+                raise RuntimeError(
+                    f"Staged file integrity check failed for '{COMPARISON_CSV_FILENAME}': "
+                    f"actual SHA-256 ({actual_sha256}) does not match "
+                    f"metadata.json SHA-256 ({expected_clean})."
+                )
+    return resolved
+
+
 def resolve_dataset_dir(
     dataset_dir: Path | None,
     kaggle_input_candidates: Sequence[Path] = DEFAULT_KAGGLE_INPUT_CANDIDATES,
@@ -387,6 +453,7 @@ def prepare_upload_snapshot(
     upload_root: Path = DEFAULT_UPLOAD_ROOT,
     overwrite: bool = False,
     kaggle_input_candidates: Sequence[Path] = DEFAULT_KAGGLE_INPUT_CANDIDATES,
+    comparison_csv: Path | None = None,
 ) -> dict[str, Any]:
     """Validate everything and assemble the complete dataset version directory."""
     # Step 1: Validate the experiment ID, staging directory, and base dataset snapshot.
@@ -398,6 +465,12 @@ def prepare_upload_snapshot(
     source_files = validate_staging_dir(staging_dir)
     metadata = load_experiment_metadata(source_files["metadata.json"], expected_experiment_id=validated_id)
     verify_staged_hashes(source_files, metadata)
+    # Locate and verify optional checkpoint_comparison.csv (from --comparison-csv or staging/analysis/).
+    resolved_comparison_csv = resolve_and_verify_comparison_csv(
+        staging_dir=staging_dir,
+        metadata=metadata,
+        comparison_csv=comparison_csv,
+    )
 
     resolved_snapshot_dir = resolve_dataset_dir(
         dataset_dir=dataset_dir,
@@ -456,11 +529,59 @@ def prepare_upload_snapshot(
             skip_experiment_id=validated_id if overwrite else None,
         )
 
-        # Copy only the five intended experiment files into temp_dir/<experiment_id>/.
+        # Copy the five intended core files (defer metadata.json when explicit --comparison-csv updates it).
         experiment_target_dir = temp_dir / validated_id
         experiment_target_dir.mkdir(parents=True, exist_ok=True)
+        update_snapshot_metadata = resolved_comparison_csv is not None and comparison_csv is not None
         for filename in REQUIRED_EXPERIMENT_FILES:
+            if filename == "metadata.json" and update_snapshot_metadata:
+                continue
             _copy_verified_file(source_files[filename], experiment_target_dir / filename)
+
+        # Keep optional checkpoint_comparison.csv separated inside <experiment_id>/analysis/.
+        if resolved_comparison_csv is not None:
+            comp_dst_path = experiment_target_dir / ANALYSIS_COMPARISON_CSV_REL_PATH
+            comp_size = _copy_verified_file(resolved_comparison_csv, comp_dst_path)
+
+            # Update only the snapshot copy of metadata.json so CSV and metadata hashes always match.
+            if update_snapshot_metadata:
+                comp_sha256 = compute_sha256(comp_dst_path)
+                snapshot_metadata = dict(metadata)
+                existing_analysis = (
+                    dict(metadata["analysis_artifacts"])
+                    if isinstance(metadata.get("analysis_artifacts"), dict)
+                    else {}
+                )
+                prior_entry = (
+                    dict(existing_analysis[COMPARISON_CSV_FILENAME])
+                    if isinstance(existing_analysis.get(COMPARISON_CSV_FILENAME), dict)
+                    else {}
+                )
+                prior_entry.update(
+                    {
+                        "filename": COMPARISON_CSV_FILENAME,
+                        "destination_relative_path": ANALYSIS_COMPARISON_CSV_REL_PATH.as_posix(),
+                        "size_bytes": comp_size,
+                        "sha256": comp_sha256,
+                    }
+                )
+                # Record the actual source location accurately (do not mislabel external files as staged).
+                staged_comparison_path = (staging_dir / ANALYSIS_COMPARISON_CSV_REL_PATH).resolve()
+                if resolved_comparison_csv != staged_comparison_path:
+                    prior_entry.pop("source_relative_path", None)
+                    prior_entry["source_path"] = str(resolved_comparison_csv)
+                else:
+                    prior_entry.setdefault(
+                        "source_relative_path",
+                        ANALYSIS_COMPARISON_CSV_REL_PATH.as_posix(),
+                    )
+                existing_analysis[COMPARISON_CSV_FILENAME] = prior_entry
+                snapshot_metadata["analysis_artifacts"] = existing_analysis
+
+                snapshot_meta_path = experiment_target_dir / "metadata.json"
+                with snapshot_meta_path.open("w", encoding="utf-8") as handle:
+                    json.dump(snapshot_metadata, handle, indent=2)
+                    handle.write("\n")
 
         # Write dataset-metadata.json pointing to the existing private dataset.
         dataset_meta_path = temp_dir / DATASET_METADATA_FILENAME
@@ -468,12 +589,22 @@ def prepare_upload_snapshot(
             json.dump(dataset_metadata, handle, indent=2)
             handle.write("\n")
 
-        # Final safety check: confirm only the five expected files are in <experiment_id>/.
-        actual_exp_files = sorted(path.name for path in experiment_target_dir.iterdir())
-        if actual_exp_files != sorted(REQUIRED_EXPERIMENT_FILES):
+        # Final safety check: allow only the 5 core files plus optional analysis/checkpoint_comparison.csv.
+        expected_top_level = set(REQUIRED_EXPERIMENT_FILES)
+        if resolved_comparison_csv is not None:
+            expected_top_level.add(ANALYSIS_SUBDIR_NAME)
+        actual_exp_entries = {path.name for path in experiment_target_dir.iterdir()}
+        if actual_exp_entries != expected_top_level:
             raise RuntimeError(
-                f"Prepared experiment directory contains unexpected files: {actual_exp_files}."
+                f"Prepared experiment directory contains unexpected entries: {sorted(actual_exp_entries)}."
             )
+        if resolved_comparison_csv is not None:
+            analysis_dir = experiment_target_dir / ANALYSIS_SUBDIR_NAME
+            actual_analysis_files = sorted(path.name for path in analysis_dir.iterdir())
+            if actual_analysis_files != [COMPARISON_CSV_FILENAME]:
+                raise RuntimeError(
+                    f"Prepared analysis directory contains unexpected files: {actual_analysis_files}."
+                )
 
         # Final safety check: ensure no credential files exist anywhere in the upload folder.
         all_files = sorted(path for path in temp_dir.rglob("*") if path.is_file())
@@ -758,6 +889,15 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_UPLOAD_ROOT,
         help=f"Base local directory for prepared dataset snapshots (default: {DEFAULT_UPLOAD_ROOT}).",
     )
+    parser.add_argument(
+        "--comparison-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Optional explicit path to checkpoint_comparison.csv "
+            f"(default lookup: <staging_dir>/{ANALYSIS_COMPARISON_CSV_REL_PATH.as_posix()})."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -773,6 +913,7 @@ def main() -> int:
             dataset_dir=args.dataset_dir,
             upload_root=args.upload_root,
             overwrite=args.overwrite,
+            comparison_csv=args.comparison_csv,
         )
         version_message = (
             args.message.strip()

@@ -645,3 +645,31 @@ def test_missing_remote_tracking_ref_aborts_safely(tmp_path, monkeypatch):
     git_cmds = [args for args, _ in fake_git.calls]
     assert not any(cmd[0] in {"add", "commit", "push"} for cmd in git_cmds)
 
+
+def test_push_includes_comparison_csv_and_stages_only_experiment_dir(tmp_path, monkeypatch):
+    exp_dir = _make_published_experiment(tmp_path, "experiment_01")
+    (exp_dir / "results" / "checkpoint_comparison.csv").write_text(
+        "experiment_id,checkpoint,class_name,mAP50\nexperiment_01,best.pt,cone,0.75\n",
+        encoding="utf-8",
+    )
+    fake_git = FakeGitRunner(
+        tmp_path,
+        exp_status="?? experiments/experiment_01/results/checkpoint_comparison.csv\0",
+        staged_after_add=[
+            "experiments/experiment_01/README.md",
+            "experiments/experiment_01/metadata.json",
+            "experiments/experiment_01/results/checkpoint_comparison.csv",
+        ],
+    )
+    monkeypatch.setattr(pe.subprocess, "run", fake_git)
+    monkeypatch.setattr(pe, "resolve_github_auth", lambda: (None, "local_git"))
+
+    result = pe.push_experiment("experiment_01", cwd=tmp_path)
+
+    assert result["committed"] is True
+    assert result["pushed"] is True
+    git_cmds = [args for args, _ in fake_git.calls]
+    assert ["add", "-A", "--", "experiments/experiment_01"] in git_cmds
+    assert ["push", "origin", "experiments"] in git_cmds
+
+

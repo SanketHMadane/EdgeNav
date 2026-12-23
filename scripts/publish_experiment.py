@@ -63,6 +63,11 @@ PUBLISHED_FILE_MAP = {
     "metadata.json": Path("metadata.json"),
 }
 
+# Optional checkpoint comparison CSV: staged under analysis/, published under results/.
+COMPARISON_CSV_FILENAME = "checkpoint_comparison.csv"
+STAGED_COMPARISON_CSV_REL_PATH = Path("analysis") / COMPARISON_CSV_FILENAME
+PUBLISHED_COMPARISON_CSV_REL_PATH = Path("results") / COMPARISON_CSV_FILENAME
+
 # Only allow safe single-name experiment IDs (no slashes or ".." traversal).
 EXPERIMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -234,6 +239,66 @@ def verify_staged_artifact_hashes(
                 f"actual SHA-256 ({actual_sha256}) does not match "
                 f"metadata.json SHA-256 ({expected_sha256})."
             )
+
+
+def resolve_and_verify_comparison_csv(
+    staging_dir: Path,
+    metadata: dict[str, Any],
+    comparison_csv: Path | None = None,
+) -> Path | None:
+    """Locate the optional comparison CSV and verify its SHA-256 when using staging."""
+    analysis_meta = metadata.get("analysis_artifacts")
+    recorded_entry = (
+        analysis_meta.get(COMPARISON_CSV_FILENAME)
+        if isinstance(analysis_meta, dict)
+        else None
+    )
+
+    if comparison_csv is not None:
+        # Explicit --comparison-csv path must exist and be non-empty.
+        candidate = comparison_csv.expanduser()
+        if candidate.is_symlink() and not candidate.exists():
+            raise FileNotFoundError(f"Comparison CSV is a broken symlink: {candidate}.")
+        if not candidate.exists():
+            raise FileNotFoundError(f"Specified comparison CSV does not exist: {candidate.resolve()}")
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Comparison CSV path is not a regular file: {resolved}.")
+        if resolved.stat().st_size == 0:
+            raise ValueError(f"Comparison CSV is empty (0 bytes): {resolved}.")
+        return resolved
+
+    # Otherwise check the staged analysis/checkpoint_comparison.csv file.
+    staged_candidate = staging_dir / STAGED_COMPARISON_CSV_REL_PATH
+    if staged_candidate.is_symlink() and not staged_candidate.exists():
+        raise FileNotFoundError(f"Staged comparison CSV is a broken symlink: {staged_candidate}.")
+
+    if not staged_candidate.exists():
+        # Fail clearly if metadata advertises a comparison CSV that is missing from staging.
+        if isinstance(recorded_entry, dict):
+            raise FileNotFoundError(
+                f"Metadata lists '{COMPARISON_CSV_FILENAME}' but file is missing: {staged_candidate}."
+            )
+        return None
+
+    resolved = staged_candidate.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Staged comparison CSV is not a regular file: {resolved}.")
+    if resolved.stat().st_size == 0:
+        raise ValueError(f"Staged comparison CSV is empty (0 bytes): {resolved}.")
+
+    # Verify the staged comparison CSV hash against metadata.json when recorded.
+    if isinstance(recorded_entry, dict):
+        expected_sha256 = recorded_entry.get("sha256")
+        if isinstance(expected_sha256, str) and expected_sha256.strip():
+            actual_sha256 = compute_sha256(resolved)
+            if actual_sha256 != expected_sha256.strip():
+                raise RuntimeError(
+                    f"Staged file integrity check failed for '{COMPARISON_CSV_FILENAME}': "
+                    f"actual SHA-256 ({actual_sha256}) does not match "
+                    f"metadata.json SHA-256 ({expected_sha256.strip()})."
+                )
+    return resolved
 
 
 def _escape_cell(value: Any) -> str:
@@ -497,6 +562,36 @@ def render_experiment_readme(
         lines.append("Checkpoint metadata is not available.")
     lines.append("")
 
+    # Show optional post-training analysis artifacts without inventing or interpreting metrics.
+    analysis_meta = metadata.get("analysis_artifacts")
+    comparison_entry = (
+        analysis_meta.get(COMPARISON_CSV_FILENAME)
+        if isinstance(analysis_meta, dict)
+        else None
+    )
+    if isinstance(comparison_entry, dict):
+        published_rel = (
+            comparison_entry.get("published_relative_path")
+            or PUBLISHED_COMPARISON_CSV_REL_PATH.as_posix()
+        )
+        comp_size = _format_size(comparison_entry.get("size_bytes"))
+        comp_sha = comparison_entry.get("sha256")
+        comp_sha_text = f"`{_escape_cell(comp_sha)}`" if comp_sha else "Not available"
+        lines.extend(
+            [
+                "### Analysis Artifacts",
+                "",
+                "A checkpoint comparison between `best.pt` and `last.pt` was performed "
+                "and included below. The original YOLO training `results/results.csv` "
+                "is unchanged.",
+                "",
+                "| File | Description | Size | SHA-256 |",
+                "|---|---|---|---|",
+                f"| [{published_rel}]({published_rel}) | Checkpoint comparison (`best.pt` vs `last.pt`) | {comp_size} | {comp_sha_text} |",
+                "",
+            ]
+        )
+
     # Add a clear placeholder reminder so no conclusions are ever fabricated.
     lines.extend(
         [
@@ -530,6 +625,7 @@ def publish_experiment(
     staging_root: Path = DEFAULT_STAGING_ROOT,
     experiments_root: Path = DEFAULT_EXPERIMENTS_ROOT,
     overwrite: bool = False,
+    comparison_csv: Path | None = None,
 ) -> tuple[Path, list[Path]]:
     """Validate staged artifacts and publish lightweight files into experiments/<id>/."""
     # Step 1: Validate experiment ID and destination before touching any files.
@@ -544,13 +640,53 @@ def publish_experiment(
         label="Published experiment directory",
     )
 
-    # Step 2: Validate all required staging files and metadata integrity.
+    # Step 2: Validate all required staging files, metadata, and optional comparison CSV.
     source_files = validate_staging_dir(resolved_staging_dir)
     metadata = load_metadata(source_files["metadata.json"], expected_experiment_id=validated_id)
     verify_staged_artifact_hashes(source_files, metadata)
+    resolved_comparison_csv = resolve_and_verify_comparison_csv(
+        staging_dir=resolved_staging_dir,
+        metadata=metadata,
+        comparison_csv=comparison_csv,
+    )
+
+    # Work on a copy of metadata so the original staging metadata.json is never modified.
+    published_metadata = dict(metadata)
+    if resolved_comparison_csv is not None:
+        comp_sha256 = compute_sha256(resolved_comparison_csv)
+        comp_size = resolved_comparison_csv.stat().st_size
+        existing_analysis = (
+            dict(metadata["analysis_artifacts"])
+            if isinstance(metadata.get("analysis_artifacts"), dict)
+            else {}
+        )
+        prior_entry = (
+            dict(existing_analysis[COMPARISON_CSV_FILENAME])
+            if isinstance(existing_analysis.get(COMPARISON_CSV_FILENAME), dict)
+            else {}
+        )
+        prior_entry.update(
+            {
+                "filename": COMPARISON_CSV_FILENAME,
+                "published_relative_path": PUBLISHED_COMPARISON_CSV_REL_PATH.as_posix(),
+                "size_bytes": comp_size,
+                "sha256": comp_sha256,
+            }
+        )
+        # Record the actual source location accurately instead of assuming staging/analysis/.
+        staged_comparison_path = (resolved_staging_dir / STAGED_COMPARISON_CSV_REL_PATH).resolve()
+        if comparison_csv is not None and resolved_comparison_csv != staged_comparison_path:
+            # Remove any stale staging-relative path copied from prior metadata.
+            prior_entry.pop("source_relative_path", None)
+            prior_entry["source_path"] = str(resolved_comparison_csv)
+        else:
+            prior_entry.setdefault("source_relative_path", STAGED_COMPARISON_CSV_REL_PATH.as_posix())
+        existing_analysis[COMPARISON_CSV_FILENAME] = prior_entry
+        published_metadata["analysis_artifacts"] = existing_analysis
+
     readme_text = render_experiment_readme(
         experiment_id=validated_id,
-        metadata=metadata,
+        metadata=published_metadata,
         description=description,
     )
 
@@ -562,8 +698,24 @@ def publish_experiment(
     backup_dir: Path | None = None
 
     try:
+        # Copy the required lightweight files into temp_dir without modifying staging.
         for src_name, rel_dest in PUBLISHED_FILE_MAP.items():
+            # Write updated metadata JSON when a comparison CSV was attached; otherwise copy byte-for-byte.
+            if src_name == "metadata.json" and resolved_comparison_csv is not None:
+                metadata_out = temp_dir / rel_dest
+                metadata_out.parent.mkdir(parents=True, exist_ok=True)
+                with metadata_out.open("w", encoding="utf-8") as handle:
+                    json.dump(published_metadata, handle, indent=2)
+                    handle.write("\n")
+                continue
             _copy_verified_file(source_files[src_name], temp_dir / rel_dest)
+
+        # Copy the optional checkpoint comparison CSV into results/checkpoint_comparison.csv.
+        if resolved_comparison_csv is not None:
+            _copy_verified_file(
+                resolved_comparison_csv,
+                temp_dir / PUBLISHED_COMPARISON_CSV_REL_PATH,
+            )
 
         readme_path = temp_dir / "README.md"
         readme_path.write_text(readme_text, encoding="utf-8")
@@ -613,6 +765,8 @@ def publish_experiment(
         dest_dir / "README.md",
         *(dest_dir / rel_dest for rel_dest in PUBLISHED_FILE_MAP.values()),
     ]
+    if resolved_comparison_csv is not None:
+        created_files.append(dest_dir / PUBLISHED_COMPARISON_CSV_REL_PATH)
     return dest_dir, sorted(created_files)
 
 
@@ -659,6 +813,15 @@ def parse_args() -> argparse.Namespace:
         help=f"Destination root for published experiment records (default: {DEFAULT_EXPERIMENTS_ROOT}).",
     )
     parser.add_argument(
+        "--comparison-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Optional explicit path to checkpoint_comparison.csv "
+            f"(default lookup: <staging_dir>/{STAGED_COMPARISON_CSV_REL_PATH.as_posix()})."
+        ),
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Replace an existing published experiment directory.",
@@ -676,6 +839,7 @@ def main() -> int:
             staging_root=args.staging_root,
             experiments_root=args.experiments_root,
             overwrite=args.overwrite,
+            comparison_csv=args.comparison_csv,
         )
     except (FileExistsError, FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

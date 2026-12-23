@@ -440,3 +440,90 @@ def test_main_does_not_suppress_unexpected_exceptions(monkeypatch):
         assert "unexpected internal bug" in str(exc)
 
 
+def test_collect_artifacts_includes_optional_comparison_csv_separately(tmp_path):
+    import hashlib
+
+    run_dir = _make_sample_run(tmp_path / "runs" / "detect" / "experiment_01")
+    results_root = tmp_path / "results"
+    comp_csv = results_root / "experiment_01" / "checkpoint_comparison.csv"
+    comp_csv.parent.mkdir(parents=True)
+    comp_bytes = b"experiment_id,checkpoint,class_name,precision\nexperiment_01,best.pt,cone,0.82\n"
+    comp_csv.write_bytes(comp_bytes)
+    output_root = tmp_path / "staging"
+
+    staged_dir = ca.collect_artifacts(
+        "experiment_01",
+        run_dir=run_dir,
+        output_root=output_root,
+        results_root=results_root,
+    )
+
+    # Confirm comparison CSV sits under analysis/ and never overwrites training results.csv.
+    staged_comp = staged_dir / "analysis" / "checkpoint_comparison.csv"
+    assert staged_comp.read_bytes() == comp_bytes
+    assert (staged_dir / "results.csv").read_bytes() == (run_dir / "results.csv").read_bytes()
+    assert (staged_dir / "best.pt").read_bytes() == b"best-v1"
+    assert (staged_dir / "last.pt").read_bytes() == b"last-v1"
+    assert comp_csv.read_bytes() == comp_bytes
+
+    metadata = json.loads((staged_dir / "metadata.json").read_text(encoding="utf-8"))
+    entry = metadata["analysis_artifacts"]["checkpoint_comparison.csv"]
+    assert entry["source_relative_path"] == "analysis/checkpoint_comparison.csv"
+    assert entry["sha256"] == hashlib.sha256(comp_bytes).hexdigest()
+    assert entry["size_bytes"] == len(comp_bytes)
+
+
+def test_collect_artifacts_comparison_csv_validation_and_rollback(tmp_path, monkeypatch):
+    import shutil
+
+    good_run = _make_sample_run(tmp_path / "runs" / "good", best=b"good-best", last=b"good-last")
+    output_root = tmp_path / "staging"
+
+    # Without comparison CSV, metadata keeps backward-compatible shape (no analysis_artifacts key).
+    staged_dir = ca.collect_artifacts("experiment_01", run_dir=good_run, output_root=output_root)
+    assert not (staged_dir / "analysis").exists()
+    meta_without = json.loads((staged_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "analysis_artifacts" not in meta_without
+
+    # Explicit missing comparison CSV fails and preserves existing staging directory.
+    try:
+        ca.collect_artifacts(
+            "experiment_01",
+            run_dir=good_run,
+            output_root=output_root,
+            overwrite=True,
+            comparison_csv=tmp_path / "missing_comparison.csv",
+        )
+        raise AssertionError("Expected FileNotFoundError for missing explicit comparison CSV")
+    except FileNotFoundError as exc:
+        assert "comparison CSV" in str(exc)
+    assert (staged_dir / "best.pt").read_bytes() == b"good-best"
+
+    # Simulated copy corruption on comparison CSV rejects staging and preserves existing dir.
+    comp_csv = tmp_path / "checkpoint_comparison.csv"
+    comp_csv.write_bytes(b"col\nval\n")
+    real_copy2 = shutil.copy2
+
+    def corrupt_comparison(src, dst, *args, **kwargs):
+        out = real_copy2(src, dst, *args, **kwargs)
+        if Path(src).name == "checkpoint_comparison.csv":
+            Path(dst).write_bytes(b"corrupted-csv")
+        return out
+
+    monkeypatch.setattr(ca.shutil, "copy2", corrupt_comparison)
+    try:
+        ca.collect_artifacts(
+            "experiment_01",
+            run_dir=good_run,
+            output_root=output_root,
+            overwrite=True,
+            comparison_csv=comp_csv,
+        )
+        raise AssertionError("Expected RuntimeError for comparison CSV copy mismatch")
+    except RuntimeError as exc:
+        assert "checkpoint_comparison.csv" in str(exc)
+    assert (staged_dir / "best.pt").read_bytes() == b"good-best"
+    assert not (staged_dir / "analysis").exists()
+
+
+

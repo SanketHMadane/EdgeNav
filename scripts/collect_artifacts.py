@@ -31,7 +31,13 @@ import yaml
 
 DEFAULT_RUNS_ROOT = Path("runs")
 DEFAULT_OUTPUT_ROOT = Path("outputs/artifacts_staging")
+DEFAULT_RESULTS_ROOT = Path("results")
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Optional post-training comparison CSV stored separately from raw YOLO results.csv.
+COMPARISON_CSV_FILENAME = "checkpoint_comparison.csv"
+STAGED_ANALYSIS_SUBDIR = Path("analysis")
+STAGED_COMPARISON_CSV_REL_PATH = STAGED_ANALYSIS_SUBDIR / COMPARISON_CSV_FILENAME
 
 METADATA_SCHEMA_VERSION = 1
 HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
@@ -436,12 +442,46 @@ def validate_staging_destination(staging_dir: Path, overwrite: bool) -> None:
         )
 
 
+def resolve_comparison_csv(
+    experiment_id: str,
+    comparison_csv: Path | None = None,
+    results_root: Path = DEFAULT_RESULTS_ROOT,
+) -> Path | None:
+    """Locate and validate the optional checkpoint comparison CSV if supplied or present."""
+    # When explicitly passed, require the file to exist and be non-empty.
+    if comparison_csv is not None:
+        candidate = comparison_csv.expanduser()
+        explicit = True
+    else:
+        # Otherwise check the standard results/<experiment_id>/checkpoint_comparison.csv path.
+        candidate = results_root.expanduser() / experiment_id / COMPARISON_CSV_FILENAME
+        explicit = False
+
+    if candidate.is_symlink() and not candidate.exists():
+        raise FileNotFoundError(f"Comparison CSV is a broken symlink: {candidate}.")
+
+    if not candidate.exists():
+        if explicit:
+            raise FileNotFoundError(f"Specified comparison CSV does not exist: {candidate.resolve()}")
+        # Missing optional file is allowed for older or fresh experiments.
+        return None
+
+    resolved = candidate.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Comparison CSV path is not a regular file: {resolved}.")
+    if resolved.stat().st_size == 0:
+        raise ValueError(f"Comparison CSV is empty (0 bytes): {resolved}.")
+    return resolved
+
+
 def collect_artifacts(
     experiment_id: str,
     run_dir: Path | None = None,
     runs_root: Path = DEFAULT_RUNS_ROOT,
     output_root: Path = DEFAULT_OUTPUT_ROOT,
     overwrite: bool = False,
+    comparison_csv: Path | None = None,
+    results_root: Path = DEFAULT_RESULTS_ROOT,
 ) -> Path:
     """Validate, copy, hash, and stage artifacts for one YOLO training run."""
     validated_id = validate_experiment_id(experiment_id)
@@ -458,6 +498,12 @@ def collect_artifacts(
         runs_root=runs_root,
     )
     source_files = validate_required_files(resolved_run_dir)
+    # Check for an optional post-training checkpoint comparison CSV before touching staging.
+    resolved_comparison_csv = resolve_comparison_csv(
+        experiment_id=validated_id,
+        comparison_csv=comparison_csv,
+        results_root=results_root,
+    )
     training_config = load_training_config(source_files["args.yaml"])
     validation_metrics = extract_validation_metrics(source_files["results.csv"])
     git_info = get_git_info(REPO_ROOT)
@@ -471,7 +517,9 @@ def collect_artifacts(
     try:
         checkpoints_meta: dict[str, dict[str, Any]] = {}
         artifacts_meta: dict[str, dict[str, Any]] = {}
+        analysis_meta: dict[str, dict[str, Any]] = {}
 
+        # Copy and verify the four required training files without touching originals.
         for filename, src_path in source_files.items():
             dst_path = temp_dir / filename
             source_sha256 = compute_sha256(src_path)
@@ -493,7 +541,27 @@ def collect_artifacts(
             else:
                 artifacts_meta[filename] = entry
 
-        metadata = {
+        # Copy the optional comparison CSV into analysis/ so it stays separate from results.csv and checkpoints.
+        if resolved_comparison_csv is not None:
+            analysis_dst = temp_dir / STAGED_COMPARISON_CSV_REL_PATH
+            analysis_dst.parent.mkdir(parents=True, exist_ok=True)
+            analysis_source_sha256 = compute_sha256(resolved_comparison_csv)
+            shutil.copy2(resolved_comparison_csv, analysis_dst)
+            analysis_copied_sha256 = compute_sha256(analysis_dst)
+            if analysis_copied_sha256 != analysis_source_sha256:
+                raise RuntimeError(
+                    f"Integrity check failed for '{COMPARISON_CSV_FILENAME}': copied file SHA-256 "
+                    f"({analysis_copied_sha256}) does not match source SHA-256 ({analysis_source_sha256})."
+                )
+            analysis_meta[COMPARISON_CSV_FILENAME] = {
+                "filename": COMPARISON_CSV_FILENAME,
+                "source_relative_path": STAGED_COMPARISON_CSV_REL_PATH.as_posix(),
+                "source_path": str(resolved_comparison_csv),
+                "size_bytes": analysis_dst.stat().st_size,
+                "sha256": analysis_copied_sha256,
+            }
+
+        metadata: dict[str, Any] = {
             "schema_version": METADATA_SCHEMA_VERSION,
             "experiment_id": validated_id,
             "collection_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -506,6 +574,9 @@ def collect_artifacts(
             "training_config": training_config,
             "validation_metrics": validation_metrics,
         }
+        # Only add analysis_artifacts when present to stay backward compatible with older metadata.
+        if analysis_meta:
+            metadata["analysis_artifacts"] = analysis_meta
 
         metadata_path = temp_dir / "metadata.json"
         with metadata_path.open("w", encoding="utf-8") as handle:
@@ -567,6 +638,21 @@ def parse_args() -> argparse.Namespace:
         help=f"Base staging directory (default: {DEFAULT_OUTPUT_ROOT}).",
     )
     parser.add_argument(
+        "--comparison-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Optional explicit path to checkpoint_comparison.csv "
+            f"(default lookup: {DEFAULT_RESULTS_ROOT}/<experiment_id>/{COMPARISON_CSV_FILENAME})."
+        ),
+    )
+    parser.add_argument(
+        "--results-root",
+        type=Path,
+        default=DEFAULT_RESULTS_ROOT,
+        help=f"Base results directory checked for optional analysis files (default: {DEFAULT_RESULTS_ROOT}).",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Replace an existing staged artifact directory for this experiment.",
@@ -583,6 +669,8 @@ def main() -> int:
             runs_root=args.runs_root,
             output_root=args.output_root,
             overwrite=args.overwrite,
+            comparison_csv=args.comparison_csv,
+            results_root=args.results_root,
         )
     except (FileExistsError, FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -598,6 +686,9 @@ def main() -> int:
     print(f"Artifacts collected successfully under: {staging_dir}")
     for name in (*REQUIRED_FILES.keys(), "metadata.json"):
         print(f"  - {staging_dir / name}")
+    staged_comparison = staging_dir / STAGED_COMPARISON_CSV_REL_PATH
+    if staged_comparison.is_file():
+        print(f"  - {staged_comparison}")
     return 0
 
 

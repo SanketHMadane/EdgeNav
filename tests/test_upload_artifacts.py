@@ -699,3 +699,246 @@ def test_oserror_reports_concise_message_to_stderr(monkeypatch, capsys):
     assert "Error: Filesystem error" in captured.err
     assert "No space left on device" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_upload_includes_optional_comparison_csv_under_analysis(tmp_path):
+    staging_root = tmp_path / "staging"
+    upload_root = tmp_path / "upload"
+    snapshot_dir = _make_snapshot_dir(
+        tmp_path / "snapshot",
+        existing_experiments={"experiment_00": {"best.pt": b"prev-best"}},
+    )
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    comp_bytes = b"experiment_id,checkpoint,class_name,mAP50-95\nexperiment_01,best.pt,cone,0.45\n"
+    comp_path = staging_dir / "analysis" / "checkpoint_comparison.csv"
+    comp_path.parent.mkdir(parents=True)
+    comp_path.write_bytes(comp_bytes)
+
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": len(comp_bytes),
+            "sha256": _sha256(comp_bytes),
+        }
+    }
+    (staging_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    summary = ua.prepare_upload_snapshot(
+        "experiment_01",
+        staging_root=staging_root,
+        dataset_dir=snapshot_dir,
+        upload_root=upload_root,
+    )
+    upload_dir = summary["upload_dir"]
+
+    # Confirm comparison CSV is under experiment_01/analysis/, never next to best.pt/last.pt.
+    assert (upload_dir / "experiment_01" / "analysis" / "checkpoint_comparison.csv").read_bytes() == comp_bytes
+    assert not (upload_dir / "experiment_01" / "checkpoint_comparison.csv").exists()
+    assert (upload_dir / "experiment_01" / "best.pt").read_bytes() == b"fake-best-weights"
+    assert (upload_dir / "experiment_01" / "last.pt").read_bytes() == b"fake-last-weights"
+    assert (upload_dir / "experiment_00" / "best.pt").read_bytes() == b"prev-best"
+    assert "experiment_01/analysis/checkpoint_comparison.csv" in summary["included_files"]
+
+
+def test_upload_rejects_tampered_comparison_csv_and_preserves_previous_snapshot(tmp_path):
+    staging_root = tmp_path / "staging"
+    upload_root = tmp_path / "upload"
+    snapshot_dir = _make_snapshot_dir(tmp_path / "snapshot")
+
+    # Prepare an initial valid snapshot first.
+    _make_staging_dir(staging_root, "experiment_01", best_bytes=b"valid-v1")
+    first = ua.prepare_upload_snapshot(
+        "experiment_01",
+        staging_root=staging_root,
+        dataset_dir=snapshot_dir,
+        upload_root=upload_root,
+    )
+
+    # Create a second experiment with a tampered comparison CSV.
+    bad_staging = _make_staging_dir(staging_root, "experiment_02")
+    comp_path = bad_staging / "analysis" / "checkpoint_comparison.csv"
+    comp_path.parent.mkdir(parents=True)
+    comp_path.write_bytes(b"tampered")
+    meta = json.loads((bad_staging / "metadata.json").read_text(encoding="utf-8"))
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": len(b"expected"),
+            "sha256": _sha256(b"expected"),
+        }
+    }
+    (bad_staging / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        ua.prepare_upload_snapshot(
+            "experiment_02",
+            staging_root=staging_root,
+            dataset_dir=snapshot_dir,
+            upload_root=upload_root,
+        )
+        raise AssertionError("Expected RuntimeError for tampered comparison CSV")
+    except RuntimeError as exc:
+        assert "checkpoint_comparison.csv" in str(exc)
+
+    assert (first["upload_dir"] / "experiment_01" / "best.pt").read_bytes() == b"valid-v1"
+    assert not (first["upload_dir"] / "experiment_02").exists()
+
+
+def test_upload_explicit_comparison_csv_updates_snapshot_metadata_and_preserves_staging(tmp_path):
+    staging_root = tmp_path / "staging"
+    upload_root = tmp_path / "upload"
+    snapshot_dir = _make_snapshot_dir(
+        tmp_path / "snapshot",
+        existing_experiments={"experiment_00": {"best.pt": b"prev-best"}},
+    )
+    staging_dir = _make_staging_dir(staging_root, "experiment_01")
+
+    # Seed staging metadata with a stale comparison entry, an unrelated analysis entry, and custom field.
+    other_entry = {"filename": "other_notes.csv", "sha256": "def456", "size_bytes": 24}
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["custom_note"] = "preserve-me"
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": 9,
+            "sha256": _sha256(b"old-entry"),
+        },
+        "other_notes.csv": other_entry,
+    }
+    orig_staging_meta_text = json.dumps(meta, indent=2) + "\n"
+    (staging_dir / "metadata.json").write_text(orig_staging_meta_text, encoding="utf-8")
+
+    # Create an external comparison CSV outside staging.
+    external_csv = tmp_path / "results" / "experiment_01" / "checkpoint_comparison.csv"
+    external_csv.parent.mkdir(parents=True)
+    comp_bytes = b"experiment_id,checkpoint,class_name,mAP50,mAP50-95\nexperiment_01,last.pt,cone,0.71,0.48\n"
+    external_csv.write_bytes(comp_bytes)
+
+    summary = ua.prepare_upload_snapshot(
+        "experiment_01",
+        staging_root=staging_root,
+        dataset_dir=snapshot_dir,
+        upload_root=upload_root,
+        comparison_csv=external_csv,
+    )
+    upload_dir = summary["upload_dir"]
+
+    # Confirm uploaded CSV exists under analysis/ and matches snapshot metadata SHA-256 and size.
+    uploaded_csv = upload_dir / "experiment_01" / "analysis" / "checkpoint_comparison.csv"
+    assert uploaded_csv.read_bytes() == comp_bytes
+    uploaded_meta = json.loads((upload_dir / "experiment_01" / "metadata.json").read_text(encoding="utf-8"))
+    comp_entry = uploaded_meta["analysis_artifacts"]["checkpoint_comparison.csv"]
+    assert comp_entry["filename"] == "checkpoint_comparison.csv"
+    assert comp_entry["destination_relative_path"] == "analysis/checkpoint_comparison.csv"
+    assert comp_entry["source_path"] == str(external_csv.resolve())
+    assert "source_relative_path" not in comp_entry
+    assert comp_entry["size_bytes"] == len(comp_bytes)
+    assert comp_entry["sha256"] == _sha256(uploaded_csv.read_bytes())
+
+    # Existing metadata fields, unrelated analysis entries, and earlier experiments remain intact.
+    assert uploaded_meta["schema_version"] == meta["schema_version"]
+    assert uploaded_meta["experiment_id"] == meta["experiment_id"]
+    assert uploaded_meta["checkpoints"] == meta["checkpoints"]
+    assert uploaded_meta["artifacts"] == meta["artifacts"]
+    assert uploaded_meta["custom_note"] == "preserve-me"
+    assert uploaded_meta["analysis_artifacts"]["other_notes.csv"] == other_entry
+    assert (upload_dir / "experiment_00" / "best.pt").read_bytes() == b"prev-best"
+
+    # Original staging metadata.json must remain byte-for-byte unchanged.
+    assert (staging_dir / "metadata.json").read_text(encoding="utf-8") == orig_staging_meta_text
+
+
+def test_upload_explicit_comparison_csv_failure_preserves_existing_snapshot(tmp_path, monkeypatch):
+    staging_root = tmp_path / "staging"
+    upload_root = tmp_path / "upload"
+    snapshot_dir = _make_snapshot_dir(tmp_path / "snapshot")
+    staging_dir = _make_staging_dir(staging_root, "experiment_01", best_bytes=b"stable-v1")
+
+    # Prepare an initial valid snapshot first.
+    first = ua.prepare_upload_snapshot(
+        "experiment_01",
+        staging_root=staging_root,
+        dataset_dir=snapshot_dir,
+        upload_root=upload_root,
+    )
+    orig_meta_text = (first["upload_dir"] / "experiment_01" / "metadata.json").read_text(encoding="utf-8")
+
+    # Case 1: Missing explicit --comparison-csv fails without damaging the existing snapshot.
+    missing_csv = tmp_path / "missing_comparison.csv"
+    try:
+        ua.prepare_upload_snapshot(
+            "experiment_01",
+            staging_root=staging_root,
+            dataset_dir=snapshot_dir,
+            upload_root=upload_root,
+            overwrite=True,
+            comparison_csv=missing_csv,
+        )
+        raise AssertionError("Expected FileNotFoundError for missing explicit comparison CSV")
+    except FileNotFoundError as exc:
+        assert "missing_comparison.csv" in str(exc)
+
+    assert (first["upload_dir"] / "experiment_01" / "best.pt").read_bytes() == b"stable-v1"
+    assert (first["upload_dir"] / "experiment_01" / "metadata.json").read_text(encoding="utf-8") == orig_meta_text
+
+    # Case 2: Copy failure while writing the explicit comparison CSV preserves the existing snapshot and cleans temp dirs.
+    external_csv = tmp_path / "external_comparison.csv"
+    external_csv.write_bytes(b"experiment_id,checkpoint\nexperiment_01,best.pt\n")
+    real_copy = ua._copy_verified_file
+
+    def fail_on_comparison(src_path: Path, dst_path: Path) -> int:
+        if src_path == external_csv.resolve():
+            raise RuntimeError("Simulated comparison CSV copy mismatch")
+        return real_copy(src_path, dst_path)
+
+    monkeypatch.setattr(ua, "_copy_verified_file", fail_on_comparison)
+    try:
+        ua.prepare_upload_snapshot(
+            "experiment_01",
+            staging_root=staging_root,
+            dataset_dir=snapshot_dir,
+            upload_root=upload_root,
+            overwrite=True,
+            comparison_csv=external_csv,
+        )
+        raise AssertionError("Expected RuntimeError when comparison CSV copy fails")
+    except RuntimeError as exc:
+        assert "Simulated comparison CSV copy mismatch" in str(exc)
+
+    assert (first["upload_dir"] / "experiment_01" / "best.pt").read_bytes() == b"stable-v1"
+    assert (first["upload_dir"] / "experiment_01" / "metadata.json").read_text(encoding="utf-8") == orig_meta_text
+    assert not (first["upload_dir"] / "experiment_01" / "analysis").exists()
+    assert not list(upload_root.glob(".experiment_01.upload-tmp-*"))
+
+    # Case 3: Metadata lists comparison CSV, but staged file is missing.
+    meta = json.loads((staging_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["analysis_artifacts"] = {
+        "checkpoint_comparison.csv": {
+            "filename": "checkpoint_comparison.csv",
+            "source_relative_path": "analysis/checkpoint_comparison.csv",
+            "size_bytes": 10,
+            "sha256": _sha256(b"not-there"),
+        }
+    }
+    (staging_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ua, "_copy_verified_file", real_copy)
+
+    try:
+        ua.prepare_upload_snapshot(
+            "experiment_01",
+            staging_root=staging_root,
+            dataset_dir=snapshot_dir,
+            upload_root=upload_root,
+            overwrite=True,
+        )
+        raise AssertionError("Expected FileNotFoundError when metadata lists missing comparison CSV")
+    except FileNotFoundError as exc:
+        assert "checkpoint_comparison.csv" in str(exc)
+
+    assert (first["upload_dir"] / "experiment_01" / "best.pt").read_bytes() == b"stable-v1"
+    assert (first["upload_dir"] / "experiment_01" / "metadata.json").read_text(encoding="utf-8") == orig_meta_text
