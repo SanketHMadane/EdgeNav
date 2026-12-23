@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "experiment_id": "experiment_01",
-  "collection_timestamp": "2026-12-20T18:24:28.359460+00:00",
+  "collection_timestamp": "2026-12-23T11:39:48.505429+00:00",
   "source_run_dir": "/kaggle/working/EdgeNav/runs/detect/runs/detect/yolo26n_navigation_baseline",
-  "git_commit_hash": "58e2911a289b8d0ee34b78a0872f7077024bcafc",
+  "git_commit_hash": "28503c0e3c86725589648ade6997aa2bb78e9e0f",
   "git_branch": "experiments",
   "git_is_dirty": true,
   "checkpoints": {
@@ -231,6 +231,16 @@
         "val/cls_loss": 0.88271,
         "val/l1_loss": 0.00588
       }
+    }
+  },
+  "analysis_artifacts": {
+    "checkpoint_comparison.csv": {
+      "filename": "checkpoint_comparison.csv",
+      "source_relative_path": "analysis/checkpoint_comparison.csv",
+      "source_path": "/kaggle/working/EdgeNav/results/experiment_01/checkpoint_comparison.csv",
+      "size_bytes": 3284,
+      "sha256": "400df567e2219a6cbd165ff4e3fee14b52788be2d2fc65471fb0a4ba9cdf6fd1",
+      "published_relative_path": "results/checkpoint_comparison.csv"
     }
   }
 }

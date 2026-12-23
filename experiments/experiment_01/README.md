@@ -4,10 +4,10 @@
 
 - **Experiment ID:** `experiment_01`
 - **Objective / Description:** Baseline 3-class YOLO26n navigation detector.
-- **Collection timestamp (UTC):** 2026-12-20T18:24:28.359460+00:00
+- **Collection timestamp (UTC):** 2026-12-23T11:39:48.505429+00:00
 - **Metadata schema version:** 1
 - **Source run directory:** `/kaggle/working/EdgeNav/runs/detect/runs/detect/yolo26n_navigation_baseline`
-- **Git commit:** `58e2911a289b8d0ee34b78a0872f7077024bcafc`
+- **Git commit:** `28503c0e3c86725589648ade6997aa2bb78e9e0f`
 - **Git branch:** `experiments`
 - **Working tree dirty at collection:** Yes
 
@@ -107,6 +107,14 @@ Checkpoint binaries (`best.pt`, `last.pt`) are excluded from GitHub via `.gitign
 |---|---|---|---|
 | `best.pt` | `weights/best.pt` | 5.20 MiB (5,454,405 B) | `e5ef113d757e3bfd5526e4a8310f2a12e10ea2c722209a40541eb85062042010` |
 | `last.pt` | `weights/last.pt` | 5.20 MiB (5,454,405 B) | `92588f857f576962632b3489c921a64490f610abe69fb4f98861f87a64e7c011` |
+
+### Analysis Artifacts
+
+A checkpoint comparison between `best.pt` and `last.pt` was performed and included below. The original YOLO training `results/results.csv` is unchanged.
+
+| File | Description | Size | SHA-256 |
+|---|---|---|---|
+| [results/checkpoint_comparison.csv](results/checkpoint_comparison.csv) | Checkpoint comparison (`best.pt` vs `last.pt`) | 3.2 KiB (3,284 B) | `400df567e2219a6cbd165ff4e3fee14b52788be2d2fc65471fb0a4ba9cdf6fd1` |
 
 ## Notes
 
